@@ -260,7 +260,6 @@ void tx_provide(void)
         if (provided) {
             THREAD_MEMORY_RELEASE();
             eth_regs->tx_dma[0].tdt = device.tx_tail;
-            eth_regs->tx_dma[0].tdt; // Write flush
         }
 
         net_request_signal_active(&tx_queue);
