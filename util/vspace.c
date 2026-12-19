@@ -5,9 +5,10 @@
 #include <sel4/sel4_arch/mapping.h>
 
 
-seL4_Error map_frame(cnode_specs_t *ut_cnode_specs, seL4_CPtr frame_cap, seL4_CPtr vspace, uintptr_t vaddr, seL4_CapRights_t rights)
+seL4_Error map_frame(cnode_specs_t *ut_cnode_specs, seL4_CPtr frame_cap, seL4_CPtr vspace, uintptr_t vaddr, seL4_CapRights_t rights,
+                     seL4_X86_VMAttributes attributes)
 {
-    seL4_Error err = seL4_X86_Page_Map(frame_cap, vspace, vaddr, rights, seL4_X86_Default_VMAttributes);
+    seL4_Error err = seL4_X86_Page_Map(frame_cap, vspace, vaddr, rights, attributes);
 
     for (int i = 0; i < 4 && err == seL4_FailedLookup; i++) {
         seL4_Word failed = seL4_MappingFailedLookupLevel();
@@ -41,7 +42,7 @@ seL4_Error map_frame(cnode_specs_t *ut_cnode_specs, seL4_CPtr frame_cap, seL4_CP
         }
 
         if (err == seL4_NoError) {
-            err = seL4_X86_Page_Map(frame_cap, vspace, vaddr, rights, seL4_X86_Default_VMAttributes);
+            err = seL4_X86_Page_Map(frame_cap, vspace, vaddr, rights, attributes);
         }
     }
 
@@ -49,7 +50,9 @@ seL4_Error map_frame(cnode_specs_t *ut_cnode_specs, seL4_CPtr frame_cap, seL4_CP
 }
 
 
-seL4_Error retype_and_map_frame(cnode_specs_t *cnode_specs, uintptr_t paddr, uintptr_t vaddr, seL4_CPtr vspace, seL4_Word page_type, seL4_CapRights_t rights)
+seL4_Error retype_and_map_frame_with_attrs(cnode_specs_t *cnode_specs, uintptr_t paddr, uintptr_t vaddr,
+                                         seL4_CPtr vspace, seL4_Word page_type, seL4_CapRights_t rights,
+                                         seL4_X86_VMAttributes attributes)
 {
     uint32_t retyped_cptr_idx;
     // TODO: round_down for large pages and check if it's a page type
@@ -67,7 +70,7 @@ seL4_Error retype_and_map_frame(cnode_specs_t *cnode_specs, uintptr_t paddr, uin
     }
 
     /* sddf_dprintf("retyped and try mapping at vaddr: 0x%lx with ut idx: %u, 0x%lx\n", vaddr, retyped_cptr_idx, IDX_TO_CPTR(retyped_cptr_idx)); */
-    error = map_frame(cnode_specs, IDX_TO_CPTR(cnode_specs, retyped_cptr_idx), vspace, vaddr, rights);
+    error = map_frame(cnode_specs, IDX_TO_CPTR(cnode_specs, retyped_cptr_idx), vspace, vaddr, rights, attributes);
     if (error != seL4_NoError) {
         sddf_dprintf("Error: failed to map frame at vaddr: 0x%lx, err - %u\n", vaddr, error);
         return error;
@@ -78,6 +81,14 @@ seL4_Error retype_and_map_frame(cnode_specs_t *cnode_specs, uintptr_t paddr, uin
 
 
 // TODO: add permissions
+seL4_Error retype_and_map_frame(cnode_specs_t *cnode_specs, uintptr_t paddr, uintptr_t vaddr,
+                               seL4_CPtr vspace, seL4_Word page_type, seL4_CapRights_t rights)
+{
+    return retype_and_map_frame_with_attrs(cnode_specs, paddr, vaddr, vspace, page_type,
+                                           rights, seL4_X86_Default_VMAttributes);
+}
+
+
 bool map_memory_region(cnode_specs_t *cnode_specs, uintptr_t paddr, uintptr_t size, uintptr_t vaddr)
 {
     assert(PAGE_OFFSET(paddr) == PAGE_OFFSET(vaddr));

@@ -10,3 +10,7 @@
 
 bool map_memory_region(cnode_specs_t *cnode_specs, uintptr_t paddr, uintptr_t size, uintptr_t vaddr);
 seL4_Error retype_and_map_frame(cnode_specs_t *cnode_specs, uintptr_t paddr, uintptr_t vaddr, seL4_CPtr vspace, seL4_Word page_type, seL4_CapRights_t rights);
+
+seL4_Error retype_and_map_frame_with_attrs(cnode_specs_t *cnode_specs, uintptr_t paddr, uintptr_t vaddr,
+                                         seL4_CPtr vspace, seL4_Word page_type, seL4_CapRights_t rights,
+                                         seL4_X86_VMAttributes attributes);

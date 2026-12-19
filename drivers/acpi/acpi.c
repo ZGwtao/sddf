@@ -487,7 +487,9 @@ void init(void)
         uintptr_t cur_paddr = pci_resources->pci_seg_groups[i].base_addr;
         uintptr_t cur_vaddr = ecam_base_vaddr;
         while (cur_paddr < end_paddr) {
-            error = retype_and_map_frame(&post_boot_cnode, cur_paddr, cur_vaddr, CPTR_VSPACE_PCI_DRIVER, seL4_X86_LargePageObject, seL4_ReadWrite);
+            error = retype_and_map_frame_with_attrs(&post_boot_cnode, cur_paddr, cur_vaddr,
+                                                    CPTR_VSPACE_PCI_DRIVER, seL4_X86_LargePageObject,
+                                                    seL4_ReadWrite, seL4_X86_CacheDisabled);
             if (error != seL4_NoError) {
                 sddf_dprintf("Error: failed to retype or map a frame.\n");
                 return;

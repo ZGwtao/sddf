@@ -11,6 +11,8 @@
 #include <sddf/resources/device.h>
 #include <sel4/sel4_arch/mapping.h>
 
+__attribute__((__section__(".pci_preserve_firmware_bars"))) bool pci_preserve_firmware_bars;
+
 pci_resources_t *pci_resources = (pci_resources_t *)0x60000000;
 cnode_specs_t *cnode_specs;
 uint32_t kernel_objects_ut_idx = 2;
@@ -266,6 +268,51 @@ pci_resource_windows_t alloc_resource_from_bridge(pci_bridge_node_t *parent_brid
     return allocated_windows;
 }
 
+static seL4_Error map_bar_pages(uintptr_t paddr, uintptr_t vaddr, uint32_t size, uint8_t vspace_slot)
+{
+    seL4_CPtr vspace = microkit_cspace_root_slot_to_cptr(vspace_slot);
+    uintptr_t end = paddr + size;
+    seL4_Error error;
+
+    while (paddr < end) {
+        error = retype_and_map_frame_with_attrs(cnode_specs, paddr, vaddr, vspace,
+                                                seL4_X86_4K, seL4_ReadWrite, seL4_X86_CacheDisabled);
+        if (error != seL4_NoError) {
+            sddf_dprintf("PCI|ERROR: failed to map BAR at 0x%lx: %u\n", paddr, error);
+            return error;
+        }
+
+        paddr += 1UL << seL4_PageBits;
+        vaddr += 1UL << seL4_PageBits;
+    }
+
+    return seL4_NoError;
+}
+
+static seL4_Error map_firmware_bar(struct pci_header_type0 *header, const pci_device_bar_t *bar, uint8_t vspace_slot)
+{
+    volatile uint32_t *registers = &header->bar[bar->id];
+    uint32_t low = registers[0];
+    uintptr_t paddr = low & ~0xFUL;
+
+    if (low & 1) {
+        sddf_dprintf("PCI|ERROR: firmware BAR %u is an I/O BAR\n", bar->id);
+        return seL4_InvalidArgument;
+    }
+
+    if ((low & 6) == 4) {
+        paddr |= (uint64_t)registers[1] << 32;
+    }
+
+    if (paddr == 0) {
+        sddf_dprintf("PCI|ERROR: firmware BAR %u is unconfigured\n", bar->id);
+        return seL4_InvalidArgument;
+    }
+
+    sddf_dprintf("PCI|BAR: preserving firmware BAR %u at 0x%lx\n", bar->id, paddr);
+    return map_bar_pages(paddr, bar->vaddr, bar->size, vspace_slot);
+}
+
 void map_pci_bar(pci_bridge_node_t *parent_bridge, struct pci_header_type0 *pci_header, uint8_t bar_id, uint8_t vspace_cptr_slot, uintptr_t target_vaddr, uint32_t bar_size)
 {
     pci_bar_request_t bar_request = read_bar_size(pci_header, bar_id);
@@ -312,19 +359,7 @@ void map_pci_bar(pci_bridge_node_t *parent_bridge, struct pci_header_type0 *pci_
     sddf_dprintf("Memory BAR %d: 0x%x\n", bar_id, *mem_bar);
     sddf_dprintf("Memory BAR %d: 0x%x\n", bar_id + 1, mem_bar[1]);
 
-    seL4_Error error;
-    uintptr_t cur_paddr = realloc_paddr;
-    uintptr_t end_paddr = realloc_paddr + bar_size;
-    uintptr_t cur_vaddr = target_vaddr;
-    while (cur_paddr < end_paddr) {
-        error = retype_and_map_frame(cnode_specs, cur_paddr, cur_vaddr, microkit_cspace_root_slot_to_cptr(vspace_cptr_slot), seL4_X86_4K, seL4_ReadWrite);
-        if (error != seL4_NoError) {
-            sddf_dprintf("Error: failed to retype or map a frame.\n");
-            return;
-        }
-        cur_paddr += (1 << seL4_PageBits);
-        cur_vaddr += (1 << seL4_PageBits);
-    }
+    (void)map_bar_pages(realloc_paddr, target_vaddr, bar_size, vspace_cptr_slot);
 }
 
 uint8_t get_pci_bridge_idx_by_bus(uint8_t pci_bus)
@@ -409,6 +444,36 @@ acpi_dev_t *find_acpi_dev_by_header_offset(uintptr_t header_offset)
     return ret_bridge;
 }
 
+static seL4_Error bind_irq_notification(uint8_t cspace_cptr_slot, uint8_t irq_num)
+{
+    uint8_t base_irq_cap = BASE_IRQ_CAP;
+    seL4_Error error;
+    sddf_dprintf("Try minting a notification capability: ");
+    seL4_CPtr ntf_cap = CPTR_CNODE_PCI_RESOURCES + cnode_specs->end;
+    error = seL4_CNode_Mint(CPTR_CNODE_PCI_RESOURCES, cnode_specs->end, 58, microkit_cspace_root_slot_to_cptr(cspace_cptr_slot), 1, 58, seL4_ReadWrite, 1 << irq_num);
+    if (error != seL4_NoError) {
+        sddf_dprintf("Error: failed to mint a notification - %d\n", error);
+    } else {
+        sddf_dprintf("Success!\n");
+    }
+    cnode_specs->end++;
+
+    seL4_CPtr handler_cap = microkit_cspace_root_slot_to_cptr(cspace_cptr_slot) + base_irq_cap + irq_num;
+
+#ifdef CONFIG_DEBUG_BUILD
+    seL4_Word ret = seL4_DebugCapIdentify(handler_cap);
+    sddf_dprintf("ret: %lu\n", ret);
+#endif
+    sddf_dprintf("Try bind the handler to notification: ");
+    error = seL4_IRQHandler_SetNotification(handler_cap, ntf_cap);
+    if (error != seL4_NoError) {
+        sddf_dprintf("Error: failed to bind to notification - %d\n", error);
+    } else {
+        sddf_dprintf("Success!\n");
+    }
+    return error;
+}
+
 void bind_irq(acpi_dev_t *pci_bridge, struct pci_header_type0 *pci_header, uint8_t pci_bus, uint8_t pci_dev, uint8_t pci_func, uint8_t cspace_cptr_slot, uint8_t irq_num, uint8_t irq_vector)
 {
     uint8_t base_irq_cap = 138;
@@ -428,7 +493,7 @@ void bind_irq(acpi_dev_t *pci_bridge, struct pci_header_type0 *pci_header, uint8
             return;
         }
 
-        if (dev_num == pci_dev) {
+        if (dev_num == pci_dev && pci_prt->pin + 1 == pci_header->interrupt_pin) {
             gsi_number = pci_prt->gsi;
             sddf_dprintf("Found the GSI numebr %u for the device\n", gsi_number);
             break;
@@ -448,27 +513,7 @@ void bind_irq(acpi_dev_t *pci_bridge, struct pci_header_type0 *pci_header, uint8
         sddf_dprintf("Success!\n");
     }
 
-    sddf_dprintf("Try minting a notification capability: ");
-    seL4_CPtr ntf_cap = CPTR_CNODE_PCI_RESOURCES + cnode_specs->end;
-    error = seL4_CNode_Mint(CPTR_CNODE_PCI_RESOURCES, cnode_specs->end, 58, microkit_cspace_root_slot_to_cptr(cspace_cptr_slot), 1, 58, seL4_ReadWrite, 1 << irq_num);
-    if (error != seL4_NoError) {
-        sddf_dprintf("Error: failed to mint a notification - %d\n", error);
-    } else {
-        sddf_dprintf("Success!\n");
-    }
-    cnode_specs->end++;
-
-    seL4_CPtr handler_cap = microkit_cspace_root_slot_to_cptr(cspace_cptr_slot) + base_irq_cap + irq_num;
-
-    seL4_Word ret = seL4_DebugCapIdentify(handler_cap);
-    sddf_dprintf("ret: %lu\n", ret);
-    sddf_dprintf("Try bind the handler to notification: ");
-    error = seL4_IRQHandler_SetNotification(handler_cap, ntf_cap);
-    if (error != seL4_NoError) {
-        sddf_dprintf("Error: failed to bind to notification - %d\n", error);
-    } else {
-        sddf_dprintf("Success!\n");
-    }
+    (void)bind_irq_notification(cspace_cptr_slot, irq_num);
 }
 
 pci_bridge_node_t *find_parent_pci_bridge(pci_bridge_node_t *bridge_node, uint8_t bus)
@@ -489,27 +534,141 @@ pci_bridge_node_t *find_parent_pci_bridge(pci_bridge_node_t *bridge_node, uint8_
     return direct_parent_bridge;
 }
 
+static seL4_Error bind_msi_irq(struct pci_header_type0 *header, const pci_device_config_t *device,
+                              const pci_device_irq_t *irq)
+{
+    struct shared_pci_cap *capability;
+    volatile uint16_t *control;
+    volatile uint16_t *data;
+    volatile uint32_t *address;
+    seL4_Error error;
+    uint16_t flags;
+
+    capability = find_pci_cap_by_id(header, PCI_CAP_ID_MSIX);
+    if (capability != NULL) {
+        control = (volatile uint16_t *)((uintptr_t)capability + 2);
+        *control &= ~BIT(15);
+    }
+
+    capability = find_pci_cap_by_id(header, PCI_CAP_ID_MSI);
+    if (capability == NULL) {
+        sddf_dprintf("PCI|ERROR: selected NIC has no MSI capability\n");
+        return seL4_InvalidArgument;
+    }
+
+    error = seL4_IRQControl_GetMSI(CPTR_CNODE_PCI_RESOURCES + 1,
+                                   microkit_cspace_root_slot_to_cptr(device->cspace_cptr_slot),
+                                   BASE_IRQ_CAP + irq->ch, 64 - PD_ROOT_CAP_BITS,
+                                   device->bus, device->dev, device->func, 0, irq->vector);
+    if (error != seL4_NoError) {
+        sddf_dprintf("PCI|ERROR: GetMSI failed: %u\n", error);
+        return error;
+    }
+
+    error = bind_irq_notification(device->cspace_cptr_slot, irq->ch);
+    if (error != seL4_NoError) {
+        return error;
+    }
+
+    control = (volatile uint16_t *)((uintptr_t)capability + 2);
+    flags = *control;
+    *control = flags & ~BIT(0);
+    address = (volatile uint32_t *)((uintptr_t)capability + 4);
+    /* Physical delivery to CPU0 (APIC ID 0), as in this system's core layout. */
+    address[0] = 0xFEE00000;
+    if (flags & BIT(7)) {
+        address[1] = 0;
+        data = (volatile uint16_t *)((uintptr_t)capability + 12);
+    } else {
+        data = (volatile uint16_t *)((uintptr_t)capability + 8);
+    }
+
+    /* seL4 pc99: IRQ_INT_OFFSET (0x20) + irq_user_min (16) + user vector. */
+    *data = 0x4000 | (0x30 + irq->vector);
+    if (flags & BIT(8)) {
+        volatile uint32_t *mask;
+        mask = (volatile uint32_t *)((uintptr_t)data + 4);
+        *mask &= ~BIT(0);
+    }
+
+    *control = (flags & ~(BIT(4) | BIT(5) | BIT(6))) | BIT(0);
+    header->command |= BIT(1) | BIT(2) | BIT(10);
+    sddf_dprintf("PCI|MSI: BDF=%u:%u.%u data=0x%x channel=%u\n",
+                 device->bus, device->dev, device->func, *data, irq->ch);
+    return seL4_NoError;
+}
+
+static void enable_legacy_interrupts(struct pci_header_type0 *header)
+{
+    struct shared_pci_cap *capability;
+    volatile uint16_t *control;
+
+    capability = find_pci_cap_by_id(header, PCI_CAP_ID_MSI);
+    if (capability != NULL) {
+        control = (volatile uint16_t *)((uintptr_t)capability + 2);
+        *control &= ~BIT(0);
+    }
+
+    capability = find_pci_cap_by_id(header, PCI_CAP_ID_MSIX);
+    if (capability != NULL) {
+        control = (volatile uint16_t *)((uintptr_t)capability + 2);
+        *control &= ~BIT(15);
+    }
+
+    header->command = (header->command | BIT(2) | BIT(1)) & ~BIT(10);
+}
+
 void config_pci_device(pci_device_config_t *device_config, uintptr_t bus_base, uint8_t bus_start, uint8_t bus_end)
 {
     struct pci_header_type0 *pci_header = (struct pci_header_type0 *)(bus_base + (device_config->bus << 20) + (device_config->dev << 15) + (device_config->func << 12));
     pci_bridge_node_t *parent_bridge = find_parent_pci_bridge(host_bridge, device_config->bus);
 
+    if (parent_bridge->acpi_dev == NULL) {
+        sddf_dprintf("PCI|ERROR: parent bridge has no ACPI routing information\n");
+        return;
+    }
+
     sddf_dprintf("parent_bridge: 0x%lx, header: 0x%lx\n", (uintptr_t)parent_bridge->acpi_dev, (uintptr_t)parent_bridge->bridge_header);
     for (int i = 0; i < device_config->num_bars; i++) {
-        map_pci_bar(parent_bridge, pci_header, device_config->bars[i].id, device_config->vspace_cptr_slot, device_config->bars[i].vaddr, device_config->bars[i].size);
+        if (pci_preserve_firmware_bars) {
+            seL4_Error error;
+            error = map_firmware_bar(pci_header, &device_config->bars[i], device_config->vspace_cptr_slot);
+            if (error != seL4_NoError) {
+                return;
+            }
+        } else {
+            map_pci_bar(parent_bridge, pci_header, device_config->bars[i].id,
+                        device_config->vspace_cptr_slot, device_config->bars[i].vaddr,
+                        device_config->bars[i].size);
+        }
     }
     sddf_dprintf("Finished BAR mapping\n");
 
     for (int i = 0; i < device_config->num_irqs; i++) {
-        // FIXME: support only legacy I/O APIC for now
-        bind_irq(parent_bridge->acpi_dev, pci_header, device_config->bus, device_config->dev, device_config->func, device_config->cspace_cptr_slot, device_config->irqs[i].ch, device_config->irqs[i].vector);
+        if (device_config->irqs[i].type == IRQ_MSI) {
+            seL4_Error error;
+            error = bind_msi_irq(pci_header, device_config, &device_config->irqs[i]);
+            if (error != seL4_NoError) {
+                return;
+            }
+        } else if (device_config->irqs[i].type == IRQ_IOAPIC) {
+            bind_irq(parent_bridge->acpi_dev, pci_header, device_config->bus,
+                     device_config->dev, device_config->func, device_config->cspace_cptr_slot,
+                     device_config->irqs[i].ch, device_config->irqs[i].vector);
+        } else {
+            sddf_dprintf("PCI|ERROR: unsupported interrupt mode\n");
+            return;
+        }
     }
 
-    pci_header->command = pci_header->command | BIT(2) | BIT(1);
+    if (device_config->irqs[0].type == IRQ_IOAPIC) {
+        enable_legacy_interrupts(pci_header);
+    }
 
     /* Multiple devices are configured in one init pass.  A deferred notify
      * has only one pending slot in libmicrokit, so a later device would
      * overwrite an earlier device's ready notification. */
+    sddf_dprintf("PCI|READY: ch=%u, BDF=%u:%u.%u\n", device_config->notify_ch, device_config->bus, device_config->dev, device_config->func);
     sddf_notify(device_config->notify_ch);
 }
 
@@ -544,7 +703,9 @@ pci_bar_request_t scan_and_calc_bar_size(uintptr_t host_bridge_base, pci_bridge_
                          pci_header->header_type & 0x3F);
 
             // Clear bit `Bus Master Enable` to disable I/O Requests before re-configuration
-            pci_header->command = pci_header->command & (~BIT(2)) & (~BIT(1));
+            if (!pci_preserve_firmware_bars) {
+                pci_header->command = pci_header->command & (~BIT(2)) & (~BIT(1));
+            }
 
             if (pci_header->header_type & 0x3F) {
                 struct pci_header_type1 *bridge_header = (struct pci_header_type1 *)pci_header;
@@ -559,6 +720,11 @@ pci_bar_request_t scan_and_calc_bar_size(uintptr_t host_bridge_base, pci_bridge_
                 num_pci_bridge_nodes++;
                 pci_bridge_nodes[bridge_idx].parent = parent_bridge;
                 pci_bridge_nodes[bridge_idx].bridge_header = bridge_header;
+                if (pci_preserve_firmware_bars) {
+                    uint64_t offset = (uintptr_t)bridge_header & ((1UL << 28) - 1);
+                    pci_bridge_nodes[bridge_idx].acpi_dev = find_acpi_dev_by_header_offset(offset);
+                }
+
 
                 if (child) {
                     child->next = &pci_bridge_nodes[bridge_idx];
@@ -572,7 +738,7 @@ pci_bar_request_t scan_and_calc_bar_size(uintptr_t host_bridge_base, pci_bridge_
                     pci_bar_request_t bar_request = scan_and_calc_bar_size(host_bridge_base, &pci_bridge_nodes[bridge_idx], child_bridge_bus);
                     bar_request_summary = merge_bar_requests(bar_request_summary, bar_request);
                 }
-            } else {
+            } else if (!pci_preserve_firmware_bars) {
                 for (uint8_t bar_id = 0; bar_id < 6; bar_id++) {
                     pci_bar_request_t bar_request = read_bar_size((struct pci_header_type0 *)pci_header, bar_id);
                     if (bar_request.mem_64bit > 0) {
@@ -775,7 +941,9 @@ void init(void)
 
         sddf_dprintf("host_bridge: 0x%lx\n", (uintptr_t)host_bridge_dev);
         host_bridge->acpi_dev = host_bridge_dev;
-        alloc_resource_for_bridges(host_bridge);
+        if (!pci_preserve_firmware_bars) {
+            alloc_resource_for_bridges(host_bridge);
+        }
 
         for (int j = 0; j < devices_config.num_dev; j++) {
             config_pci_device(&devices_config.devs[j], pci_seg_group->base_addr, pci_seg_group->bus_start, pci_seg_group->bus_end);
