@@ -204,12 +204,12 @@ static void rx_return(void)
 {
     bool packets_transferred = false;
     while (!hw_rx_ring_empty()) {
-        ixgbe_adv_rx_desc_wb_t desc = device.rx_ring[device.rx_head].wb;
-        if ((desc.upper.status_error & IXGBE_RXDADV_STAT_DD) == 0) {
+        uint32_t status = device.rx_ring[device.rx_head].wb.upper.status_error;
+        if ((status & IXGBE_RXDADV_STAT_DD) == 0) {
             // The desciptor hasn't been used by hardware, implying no more available packets received
             break;
         }
-        if ((desc.upper.status_error & IXGBE_RXDADV_STAT_EOP) == 0) {
+        if ((status & IXGBE_RXDADV_STAT_EOP) == 0) {
             // See Table 7-16: DD=1 and EOP=0
             sddf_dprintf("ETH|ERROR: The packet spans across multiple descriptors.\n");
             break;
@@ -219,7 +219,7 @@ static void rx_return(void)
         THREAD_MEMORY_ACQUIRE();
 
         net_buff_desc_t buffer = device.rx_desc_mdata[device.rx_head];
-        buffer.len = desc.upper.length;
+        buffer.len = device.rx_ring[device.rx_head].wb.upper.length;
         int err = net_enqueue_active(&rx_queue, buffer);
         assert(!err);
 
@@ -286,9 +286,9 @@ void tx_return(void)
     size_t returned = 0;
     while (!hw_tx_ring_empty()) {
         /* check if this buffer has been sent by the device */
-        ixgbe_adv_tx_desc_wb_t hw_desc = device.tx_ring[device.tx_head].wb;
+        uint32_t status = device.tx_ring[device.tx_head].wb.status;
 
-        if ((hw_desc.status & IXGBE_ADVTXD_STAT_DD) == 0)
+        if ((status & IXGBE_ADVTXD_STAT_DD) == 0)
             break;
 
         net_buff_desc_t desc_mdata = device.tx_desc_mdata[device.tx_head];
