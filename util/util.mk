@@ -15,7 +15,11 @@ ifeq ($(strip $(ARCH)),)
 $(error ARCH must be specified)
 endif
 
-OBJS_LIBUTIL := cache.o sddf_printf.o assert.o bitarray.o fsmalloc.o arch_timestamp_counter.o cspace.o vspace.o
+OBJS_LIBUTIL := cache.o sddf_printf.o assert.o bitarray.o fsmalloc.o arch_timestamp_counter.o
+
+ifeq ($(ARCH),x86_64)
+OBJS_LIBUTIL += cspace.o vspace.o
+endif
 
 ifeq ($(strip $(SDDF_CUSTOM_LIBC)),1)
 	CFLAGS += -I${SDDF}/include/sddf/util/custom_libc
