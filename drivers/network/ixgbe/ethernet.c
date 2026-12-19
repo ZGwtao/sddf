@@ -273,9 +273,17 @@ void tx_provide(void)
     }
 }
 
+static void notify_tx_return(void)
+{
+    if (net_require_signal_free(&tx_queue)) {
+        net_cancel_signal_free(&tx_queue);
+        microkit_notify(config.virt_tx.id);
+    }
+}
+
 void tx_return(void)
 {
-    bool enqueued = false;
+    size_t returned = 0;
     while (!hw_tx_ring_empty()) {
         /* check if this buffer has been sent by the device */
         ixgbe_adv_tx_desc_wb_t hw_desc = device.tx_ring[device.tx_head].wb;
@@ -286,14 +294,19 @@ void tx_return(void)
         net_buff_desc_t desc_mdata = device.tx_desc_mdata[device.tx_head];
         int err = net_enqueue_free(&tx_queue, desc_mdata);
         assert(!err);
-        enqueued = true;
-
         device.tx_head = (device.tx_head + 1) % NUM_TX_DESCS;
+
+        /* Publish completed buffers before a budget pause can delay the rest
+         * of the ring. The consumer's signal flag coalesces pending wakeups. */
+        returned++;
+        if (returned == TX_CLEAN_BATCH) {
+            notify_tx_return();
+            returned = 0;
+        }
     }
 
-    if (enqueued && net_require_signal_free(&tx_queue)) {
-        net_cancel_signal_free(&tx_queue);
-        microkit_notify(config.virt_tx.id);
+    if (returned != 0) {
+        notify_tx_return();
     }
 }
 
