@@ -428,17 +428,20 @@ def generate(
         #     Map(eth_region_0, vaddr=0x2000000, perms="rw", cached=False)
         # )
 
+        # X550 descriptor RAM is DMA coherent on vb-105; keep PCI MMIO uncached.
         hw_rx_ring_buffer = MemoryRegion(
             sdf, name="hw_rx_ring_buffer", size=0x4000, paddr=0x10000000
         )
         sdf.add_mr(hw_rx_ring_buffer)
-        ethernet_driver.add_map(Map(hw_rx_ring_buffer, vaddr=0x2400000, perms="rw", cached=False))
+        ethernet_driver.add_map(Map(hw_rx_ring_buffer, vaddr=0x2400000, perms="rw",
+                                    cached=board.name == "vb_105"))
 
         hw_tx_ring_buffer = MemoryRegion(
             sdf, name="hw_tx_ring_buffer", size=0x4000, paddr=0x10004000
         )
         sdf.add_mr(hw_tx_ring_buffer)
-        ethernet_driver.add_map(Map(hw_tx_ring_buffer, vaddr=0x2404000, perms="rw", cached=False))
+        ethernet_driver.add_map(Map(hw_tx_ring_buffer, vaddr=0x2404000, perms="rw",
+                                    cached=board.name == "vb_105"))
 
         # MSI
         # eth_irq = SystemDescription.IrqMsi(
