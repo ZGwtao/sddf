@@ -30,7 +30,7 @@ __attribute__((__section__(".device_resources"))) device_resources_t device_reso
 __attribute__((__section__(".ecam_configs"))) pci_ecam_config_t pci_ecam_config;
 
 pci_bridge_node_t *host_bridge;
-pci_devices_config_t devices_config;
+__attribute__((__section__(".pci_devices_config"))) pci_devices_config_t devices_config;
 
 /**
  * Look for the capability of a device by ID
@@ -701,13 +701,9 @@ void get_ut_by_paddr(uintptr_t target_paddr)
     }
 }
 
-void init(void)
+/* Keep the historical QEMU defaults for existing systems. */
+static void init_default_devices_config(void)
 {
-    if (!acpi_ready) {
-        sddf_dprintf("ACPI driver has not set things up. Waiting for signaling\n");
-        return;
-    }
-
     // QEMU
     devices_config.devs[0].bus = 0;
     devices_config.devs[0].dev = 2;
@@ -741,31 +737,18 @@ void init(void)
     devices_config.devs[1].num_irqs++;
     devices_config.num_dev++;
 
-    // Hardware ethernet
-    // devices_config.devs[0].bus = 1;
-    // devices_config.devs[0].dev = 0;
-    // devices_config.devs[0].func = 0;
-    // devices_config.devs[0].bars[0].id = 0;
-    // devices_config.devs[0].bars[0].vaddr = 0x2000000;
-    // devices_config.devs[0].bars[0].size = 0x100000;
-    // devices_config.devs[0].irqs[0].type = IRQ_IOAPIC;
-    // devices_config.devs[0].irqs[0].ch = 16;
-    // devices_config.devs[0].num_bars++;
-    // devices_config.devs[0].num_irqs++;
-    // devices_config.num_dev++;
+}
 
-    // Hardware NVMe
-    /* devices_config.devs[0].bus = 2; */
-    /* devices_config.devs[0].dev = 0; */
-    /* devices_config.devs[0].func = 0; */
-    /* devices_config.devs[0].bars[0].id = 0; */
-    /* devices_config.devs[0].bars[0].vaddr = 0x20000000; */
-    /* devices_config.devs[0].bars[0].size = 0x4000; */
-    /* devices_config.devs[0].irqs[0].type = IRQ_IOAPIC; */
-    /* devices_config.devs[0].irqs[0].ch = 17; */
-    /* devices_config.devs[-1].num_bars++; */
-    /* devices_config.devs[0].num_irqs++; */
-    /* devices_config.num_dev++; */
+void init(void)
+{
+    if (!acpi_ready) {
+        sddf_dprintf("ACPI driver has not set things up. Waiting for signaling\n");
+        return;
+    }
+
+    if (devices_config.num_dev == 0) {
+        init_default_devices_config();
+    }
 
     cnode_specs = (cnode_specs_t *)&pci_resources->cnode_specs;
     sddf_dprintf("cptr_pci_resources: 0x%lx\n", (uintptr_t)CPTR_CNODE_PCI_RESOURCES);
