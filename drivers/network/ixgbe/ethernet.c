@@ -490,6 +490,8 @@ void init_3(void)
 
     sddf_dprintf("Finish NIC reset\n");
     device.init_stage = 4;
+    /* Unmask only after the PCI service has installed the handler. */
+    microkit_irq_ack(16);
 }
 
 void notified(microkit_channel ch)
@@ -521,7 +523,9 @@ void notified(microkit_channel ch)
             if (cause & BIT(RX_IRQ_VECTOR)) {
                 rx_return();
                 rx_provide();
-            } else if (cause & BIT(TX_IRQ_VECTOR)) {
+            }
+
+            if (cause & BIT(TX_IRQ_VECTOR)) {
                 tx_return();
                 tx_provide();
             }
